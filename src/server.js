@@ -1,4 +1,4 @@
-
+﻿
 import express from "express";
 import cors from "cors";
 import dotenv from "dotenv";
@@ -2641,121 +2641,164 @@ const lockRef = firestore
       .collection("systemCounters")
       .doc("jobStudentApplication");
 
-    const draftRef = firestore
-      .collection("jobStudentDrafts")
-      .doc();
 
-    const pendingQuery = firestore
-      .collection("jobStudentApplications")
-      .where("desiredJob", "==", category);
+const draftRef = firestore
+  .collection("jobStudentDrafts")
+  .doc();
 
-    const approvedQuery = firestore
-      .collection("jobStudents")
-      .where("desiredJob", "==", category);
+const pendingQuery = firestore
+  .collection("jobStudentApplications")
+  .where("desiredJob", "==", category);
 
-    const updateToken = randomUUID();
+const approvedQuery = firestore
+  .collection("jobStudents")
+  .where("desiredJob", "==", category);
 
-    const tokenHash = createHash("sha256")
-      .update(updateToken)
-      .digest("hex");
+const updateToken = randomUUID();
 
-    const result = await firestore.runTransaction(
-      async (transaction) => {
-        const [
-  counterSnapshot,
-  pendingSnapshot,
-  approvedSnapshot,
-  lockSnapshot,
-] = await Promise.all([
-  transaction.get(counterRef),
-  transaction.get(pendingQuery),
-  transaction.get(approvedQuery),
-  transaction.get(lockRef),
-]);
+const tokenHash = createHash("sha256")
+  .update(updateToken)
+  .digest("hex");
 
-        const duplicatePending =
-          pendingSnapshot.docs.some(
-            (item) =>
-              normalizeEmail(item.data().email) === email
-          );
+const result = await firestore.runTransaction(
+  async (transaction) => {
+    const [
+      counterSnapshot,
+      pendingSnapshot,
+      approvedSnapshot,
+      lockSnapshot,
+    ] = await Promise.all([
+      transaction.get(counterRef),
+      transaction.get(pendingQuery),
+      transaction.get(approvedQuery),
+      transaction.get(lockRef),
+    ]);
 
-        const duplicateApproved =
-          approvedSnapshot.docs.some(
-            (item) =>
-              normalizeEmail(item.data().email) === email
-          );
+    const duplicatePending = pendingSnapshot.docs.some(
+      (item) =>
+        normalizeEmail(item.data().email) === email
+    );
 
-          const existingLockExpiresAt =
-  lockSnapshot.data()?.expiresAt || 0;
+    const duplicateApproved = approvedSnapshot.docs.some(
+      (item) =>
+        normalizeEmail(item.data().email) === email
+    );
 
-const hasActiveLock =
-  lockSnapshot.exists &&
-  Number(existingLockExpiresAt) > Date.now();
+    if (duplicatePending || duplicateApproved) {
+      throw new Error("DUPLICATE_APPLICATION");
+    }
 
-if (
-  duplicatePending ||
-  duplicateApproved ||
-  hasActiveLock
-) {
-  throw new Error("DUPLICATE_APPLICATION");
-}
+    const now = Date.now();
+    const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
+    const expiresAtISO = new Date(expiresAt).toISOString();
 
-        if (!counterSnapshot.exists) {
-          throw new Error("COUNTER_NOT_INITIALIZED");
-        }
+    const existingLock = lockSnapshot.data();
+    const existingDraftId = existingLock?.draftId;
 
-        const currentValue =
-          counterSnapshot.data()?.value;
+    let existingDraftSnapshot = null;
 
-        if (
-          !Number.isSafeInteger(currentValue) ||
-          currentValue < 0
-        ) {
-          throw new Error("INVALID_COUNTER_VALUE");
-        }
+    if (
+      lockSnapshot.exists &&
+      Number(existingLock?.expiresAt || 0) > now &&
+      typeof existingDraftId === "string" &&
+      existingDraftId.length > 0
+    ) {
+      const existingDraftRef = firestore
+        .collection("jobStudentDrafts")
+        .doc(existingDraftId);
 
-        const nextValue = currentValue + 1;
+      existingDraftSnapshot = await transaction.get(
+        existingDraftRef
+      );
+    }
 
-        const studentId =
-          `KB${String(nextValue).padStart(7, "0")}`;
+    if (existingDraftSnapshot?.exists) {
+      const existingDraft = existingDraftSnapshot.data();
 
-        const referenceId = `REF-${studentId}`;
+      const existingDraftIsValid =
+        existingDraft.status === "Draft" &&
+        normalizeEmail(existingDraft.email) === email &&
+        existingDraft.desiredJob === category &&
+        existingDraft.expiresAt > new Date(now).toISOString();
 
-        transaction.set(lockRef, {
-  email,
-  desiredJob: category,
-  draftId: draftRef.id,
-  expiresAt: Date.now() + 7 * 24 * 60 * 60 * 1000,
-  createdAt: FieldValue.serverTimestamp(),
-});
+      if (existingDraftIsValid) {
+        const existingDraftRef = firestore
+          .collection("jobStudentDrafts")
+          .doc(existingDraftId);
 
-        transaction.create(draftRef, {
-          email,
-          desiredJob: category,
-          id: studentId,
-          referenceId,
+        transaction.update(existingDraftRef, {
           tokenHash,
-          revision: 0,
-          applicationType: "new",
-          status: "Draft",
-          createdAt: FieldValue.serverTimestamp(),
-          expiresAt: new Date(
-            Date.now() + 7 * 24 * 60 * 60 * 1000
-          ).toISOString(),
+          expiresAt: expiresAtISO,
+          updatedAt: FieldValue.serverTimestamp(),
         });
 
-        transaction.update(counterRef, {
-          value: nextValue,
+        transaction.update(lockRef, {
+          expiresAt,
           updatedAt: FieldValue.serverTimestamp(),
         });
 
         return {
-          studentId,
-          referenceId,
-          draftId: draftRef.id,
+          studentId: existingDraft.id,
+          referenceId: existingDraft.referenceId,
+          draftId: existingDraftId,
         };
       }
-    );
+    }
+
+    if (!counterSnapshot.exists) {
+      throw new Error("COUNTER_NOT_INITIALIZED");
+    }
+
+    const currentValue = counterSnapshot.data()?.value;
+
+    if (
+      !Number.isSafeInteger(currentValue) ||
+      currentValue < 0
+    ) {
+      throw new Error("INVALID_COUNTER_VALUE");
+    }
+
+    const nextValue = currentValue + 1;
+
+    const studentId =
+      `KB${String(nextValue).padStart(7, "0")}`;
+
+    const referenceId = `REF-${studentId}`;
+
+    transaction.set(lockRef, {
+      email,
+      desiredJob: category,
+      draftId: draftRef.id,
+      expiresAt,
+      createdAt: FieldValue.serverTimestamp(),
+    });
+
+    transaction.create(draftRef, {
+      email,
+      desiredJob: category,
+      id: studentId,
+      referenceId,
+      tokenHash,
+      revision: 0,
+      applicationType: "new",
+      status: "Draft",
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAt: expiresAtISO,
+    });
+
+    transaction.update(counterRef, {
+      value: nextValue,
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    return {
+      studentId,
+      referenceId,
+      draftId: draftRef.id,
+    };
+  }
+);
+
 
     return res.status(201).json({
       success: true,
