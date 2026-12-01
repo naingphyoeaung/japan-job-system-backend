@@ -1414,6 +1414,383 @@ if (duplicateExists) {
 
 
 // --------------------------------------------------
+
+// --------------------------------------------------
+// Dormitory Edit API - Update Application + NRC Registry
+// --------------------------------------------------
+app.patch(
+  "/api/dormitory/:applicationId",
+  verifyFirebaseToken,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      if (!firestore) {
+        return res.status(503).json({
+          success: false,
+          message: "Dormitory service is unavailable.",
+        });
+      }
+
+      const { applicationId } = req.params;
+      const data = req.body || {};
+
+      if (!applicationId || applicationId.includes("/")) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid application ID.",
+        });
+      }
+
+      const stringField = (value) =>
+        typeof value === "string" ? value.trim() : "";
+
+      const name = stringField(data.name);
+      const dateOfBirth = stringField(data.dateOfBirth);
+      const fatherName = stringField(data.fatherName);
+      const motherName = stringField(data.motherName);
+      const nrcNumber = stringField(data.nrcNumber);
+      const ethnicity = stringField(data.ethnicity);
+      const religion = stringField(data.religion);
+      const occupation = stringField(data.occupation);
+      const originRegion = stringField(data.originRegion);
+      const dormitoryNumber = stringField(data.dormitoryNumber);
+
+      if (
+        !name ||
+        !dateOfBirth ||
+        !fatherName ||
+        !motherName ||
+        !nrcNumber ||
+        !ethnicity ||
+        !religion ||
+        !occupation ||
+        !originRegion ||
+        !["41", "47", "51", "53", "92", "85"].includes(dormitoryNumber)
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Please complete all required information.",
+        });
+      }
+
+      const birth = new Date(`${dateOfBirth}T00:00:00`);
+
+      if (
+        Number.isNaN(birth.getTime()) ||
+        birth.toISOString().slice(0, 10) !== dateOfBirth ||
+        birth > new Date()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date of birth.",
+        });
+      }
+
+      const today = new Date();
+      let age = today.getFullYear() - birth.getFullYear();
+
+      if (
+        today.getMonth() < birth.getMonth() ||
+        (today.getMonth() === birth.getMonth() &&
+          today.getDate() < birth.getDate())
+      ) {
+        age--;
+      }
+
+      const normalizedNrc = normalizeNrc(nrcNumber);
+
+      if (!normalizedNrc) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid NRC number.",
+        });
+      }
+
+      const newNrcHash = createHash("sha256")
+        .update(normalizedNrc)
+        .digest("hex");
+
+      const applicationRef = firestore
+        .collection("dormitoryApplications")
+        .doc(applicationId);
+
+      const newRegistryRef = firestore
+        .collection("dormitoryNrcRegistry")
+        .doc(newNrcHash);
+
+        const paymentProfileRef = firestore
+  .collection("paymentProfiles")
+  .doc(applicationId);
+
+      await firestore.runTransaction(async (transaction) => {
+        const applicationSnapshot =
+          await transaction.get(applicationRef);
+
+
+        if (!applicationSnapshot.exists) {
+          const error = new Error("Dormitory application not found.");
+          error.statusCode = 404;
+          throw error;
+        }
+
+        const applicationsSnapshot = await transaction.get(
+          firestore.collection("dormitoryApplications")
+        );
+
+        const duplicateExists = applicationsSnapshot.docs.some(
+          (doc) =>
+            doc.id !== applicationId &&
+            normalizeNrc(doc.data().nrcNumber) === normalizedNrc
+        );
+
+        if (duplicateExists) {
+          const error = new Error("Duplicate NRC number.");
+          error.statusCode = 409;
+          throw error;
+        }
+
+        const newRegistrySnapshot =
+          await transaction.get(newRegistryRef);
+
+        const oldNormalizedNrc = normalizeNrc(
+          applicationSnapshot.data().nrcNumber
+        );
+
+        const oldNrcHash = oldNormalizedNrc
+          ? createHash("sha256")
+              .update(oldNormalizedNrc)
+              .digest("hex")
+          : "";
+
+                let oldRegistryRef = null;
+        let oldRegistrySnapshot = null;
+
+        if (oldNrcHash && oldNrcHash !== newNrcHash) {
+          oldRegistryRef = firestore
+            .collection("dormitoryNrcRegistry")
+            .doc(oldNrcHash);
+
+          oldRegistrySnapshot =
+            await transaction.get(oldRegistryRef);
+        }
+
+        const paymentProfileSnapshot =
+          await transaction.get(paymentProfileRef);
+
+        if (
+          newRegistrySnapshot.exists &&
+          newRegistrySnapshot.data().applicationId !== applicationId
+        ) {
+          const error = new Error("Duplicate NRC number.");
+          error.statusCode = 409;
+          throw error;
+        }
+
+        if (paymentProfileSnapshot.exists) {
+          transaction.update(paymentProfileRef, {
+            studentName: name,
+            dormitoryNumber,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+
+        transaction.update(applicationRef, {
+          name,
+          age,
+          dateOfBirth,
+          fatherName,
+          motherName,
+          nrcNumber,
+          ethnicity,
+          religion,
+          occupation,
+          originRegion,
+          dormitoryNumber,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        transaction.set(
+          newRegistryRef,
+          {
+            applicationId,
+            ...(!newRegistrySnapshot.exists
+              ? { createdAt: FieldValue.serverTimestamp() }
+              : {}),
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+
+        if (
+          oldRegistryRef &&
+          oldRegistrySnapshot?.exists &&
+          oldRegistrySnapshot.data().applicationId === applicationId
+        ) {
+          transaction.delete(oldRegistryRef);
+        }
+      });
+
+      return res.status(200).json({
+        success: true,
+        message: "Dormitory application updated successfully.",
+      });
+    } catch (error) {
+      console.error("Dormitory edit API error:", error);
+
+      return res.status(error.statusCode || 500).json({
+        success: false,
+        message:
+          error.statusCode === 409
+            ? "ဤ NRC နံပါတ်ဖြင့် မှတ်ပုံတင်ထားပြီးဖြစ်ပါသည်။"
+            : error.statusCode === 404
+              ? error.message
+              : "Unable to update dormitory application.",
+      });
+    }
+  }
+);
+
+
+// --------------------------------------------------
+// Dormitory Delete API - Delete All Related Data
+// --------------------------------------------------
+app.delete(
+  "/api/dormitory/:applicationId",
+  verifyFirebaseToken,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      if (!firestore) {
+        return res.status(503).json({
+          success: false,
+          message: "Dormitory service is unavailable.",
+        });
+      }
+
+      const { applicationId } = req.params;
+
+      if (!applicationId || applicationId.includes("/")) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid application ID.",
+        });
+      }
+
+      const applicationRef = firestore
+        .collection("dormitoryApplications")
+        .doc(applicationId);
+
+      const applicationSnapshot = await applicationRef.get();
+
+      if (!applicationSnapshot.exists) {
+        return res.status(404).json({
+          success: false,
+          message: "Dormitory application not found.",
+        });
+      }
+
+      const applicationData = applicationSnapshot.data();
+      const normalizedNrc = normalizeNrc(applicationData.nrcNumber);
+
+      const nrcHash = normalizedNrc
+        ? createHash("sha256").update(normalizedNrc).digest("hex")
+        : "";
+
+      const registryRef = nrcHash
+        ? firestore.collection("dormitoryNrcRegistry").doc(nrcHash)
+        : null;
+
+      const paymentProfileRef = firestore
+        .collection("paymentProfiles")
+        .doc(applicationId);
+
+                   // Stop future billing before deleting related records.
+      await firestore.runTransaction(async (transaction) => {
+        const profileSnapshot =
+          await transaction.get(paymentProfileRef);
+
+        if (profileSnapshot.exists) {
+          transaction.update(paymentProfileRef, {
+            status: "Deleting",
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+      });
+
+      const [paymentRecordsSnapshot, confirmationsSnapshot, registrySnapshot] =
+        await Promise.all([
+          firestore
+            .collection("paymentRecords")
+            .where("studentId", "==", applicationId)
+            .get(),
+
+          firestore
+            .collection("dormitoryMonthlyConfirmations")
+            .where("studentId", "==", applicationId)
+            .get(),
+
+          registryRef ? registryRef.get() : Promise.resolve(null),
+        ]);
+
+      const dependentRefs = [
+        ...paymentRecordsSnapshot.docs.map((doc) => doc.ref),
+        ...confirmationsSnapshot.docs.map((doc) => doc.ref),
+      ];
+
+      // Delete dependent records in safe batches.
+      for (let i = 0; i < dependentRefs.length; i += 400) {
+        const batch = firestore.batch();
+
+        dependentRefs.slice(i, i + 400).forEach((ref) => {
+          batch.delete(ref);
+        });
+
+        await batch.commit();
+      }
+
+      // Delete the main records only after dependent records are deleted.
+      const finalBatch = firestore.batch();
+
+      finalBatch.delete(paymentProfileRef);
+
+      if (
+        registryRef &&
+        registrySnapshot?.exists &&
+        registrySnapshot.data().applicationId === applicationId
+      ) {
+        finalBatch.delete(registryRef);
+      }
+
+      finalBatch.delete(applicationRef);
+
+      await finalBatch.commit();
+
+      return res.status(200).json({
+        success: true,
+        message: "Dormitory application and related records deleted successfully.",
+        deleted: {
+          paymentRecords: paymentRecordsSnapshot.size,
+          monthlyConfirmations: confirmationsSnapshot.size,
+          paymentProfile: true,
+          nrcRegistry: Boolean(
+            registrySnapshot?.exists &&
+            registrySnapshot.data().applicationId === applicationId
+          ),
+          application: true,
+        },
+      });
+    } catch (error) {
+      console.error("Dormitory delete API error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message:
+          "Unable to completely delete dormitory application and related records. Please retry.",
+      });
+    }
+  }
+);
+
 // Dormitory Approval + Payment Profile API
 // --------------------------------------------------
 

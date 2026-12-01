@@ -1,4 +1,4 @@
-
+﻿
 import dotenv from "dotenv";
 import {
   initializeApp,
@@ -150,13 +150,9 @@ async function generateMonthlyBilling() {
     .where("status", "==", "Active")
     .get();
 
-  const bulkWriter = firestore.bulkWriter();
-
   let createdCount = 0;
   let skippedCount = 0;
   let failedCount = 0;
-
-  const writeTasks = [];
 
   for (const profileDoc of profilesSnapshot.docs) {
     const profile = profileDoc.data();
@@ -230,50 +226,65 @@ async function generateMonthlyBilling() {
         .collection("paymentRecords")
         .doc(`${studentId}_${billingMonth}`);
 
-      const task = bulkWriter
-        .create(recordRef, {
-          studentId,
-          studentName: profile.studentName || "",
-          dormitoryNumber: profile.dormitoryNumber || "",
-          billingMonth,
-          paymentCategory,
-          monthlyFee,
-          paidAmount: 0,
-          balance: monthlyFee,
-          status: "Unpaid",
-          createdAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        })
-        .then(() => {
-          createdCount++;
+      const profileRef = firestore
+        .collection("paymentProfiles")
+        .doc(studentId);
 
-          console.log(
-            `Created: ${studentId} ${billingMonth} ${paymentCategory} ${monthlyFee}`
-          );
-        })
-        .catch((error) => {
-          if (
-            error.code === 6 ||
-            error.code === "already-exists"
-          ) {
-            skippedCount++;
-            return;
+      try {
+        const created = await firestore.runTransaction(
+          async (transaction) => {
+            const latestProfileSnapshot =
+              await transaction.get(profileRef);
+
+            if (
+              !latestProfileSnapshot.exists ||
+              latestProfileSnapshot.data().status !== "Active"
+            ) {
+              return false;
+            }
+
+            transaction.create(recordRef, {
+              studentId,
+              studentName: profile.studentName || "",
+              dormitoryNumber: profile.dormitoryNumber || "",
+              billingMonth,
+              paymentCategory,
+              monthlyFee,
+              paidAmount: 0,
+              balance: monthlyFee,
+              status: "Unpaid",
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+
+            return true;
           }
+        );
 
+        if (created) {
+          createdCount++;
+        } else {
+          skippedCount++;
+        }
+      } catch (error) {
+        if (
+          error.code === 6 ||
+          error.code === "already-exists"
+        ) {
+          skippedCount++;
+        } else {
           failedCount++;
 
           console.error(
             `Failed: ${studentId} ${billingMonth}`,
             error.message
           );
-        });
-
-      writeTasks.push(task);
+        }
+      }
     }
   }
 
-  await bulkWriter.close();
-  await Promise.all(writeTasks);
+
 
   console.log("Monthly billing completed.");
 
