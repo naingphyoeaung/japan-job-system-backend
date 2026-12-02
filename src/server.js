@@ -1357,32 +1357,38 @@ const nrcHash = createHash("sha256")
     };
 
     await firestore.runTransaction(async (transaction) => {
-      const registrySnapshot = await transaction.get(registryRef);
-      console.log("DORMITORY NRC CHECK:", {
-  hash: nrcHash.slice(0, 12),
-  registryExists: registrySnapshot.exists,
-});
+           const registrySnapshot = await transaction.get(registryRef);
+
+      // Check whether the registry points to an existing application.
+      let registryApplicationSnapshot = null;
+
       if (registrySnapshot.exists) {
+        const registryApplicationId =
+          registrySnapshot.data()?.applicationId;
+
+        if (registryApplicationId) {
+          registryApplicationSnapshot = await transaction.get(
+            applicationsRef.doc(registryApplicationId)
+          );
+        }
+      }
+
+      // Check all existing applications using normalized NRC.
+      const existingSnapshot = await transaction.get(applicationsRef);
+
+      const duplicateExists = existingSnapshot.docs.some((doc) => {
+        const existingNrc = normalizeNrc(doc.data().nrcNumber);
+        return existingNrc === normalizedNrc;
+      });
+
+      if (duplicateExists) {
         const error = new Error("Duplicate NRC number.");
         error.statusCode = 409;
         throw error;
       }
 
-    // Check all existing applications using normalized NRC.
-const existingSnapshot = await transaction.get(applicationsRef);
-
-const duplicateExists = existingSnapshot.docs.some((doc) => {
-  const existingNrc = normalizeNrc(doc.data().nrcNumber);
-  return existingNrc === normalizedNrc;
-});
-
-if (duplicateExists) {
-  const error = new Error("Duplicate NRC number.");
-  error.statusCode = 409;
-  throw error;
-}
-
-      transaction.create(registryRef, {
+      // Replace an orphaned or stale registry entry.
+      transaction.set(registryRef, {
         applicationId: applicationRef.id,
         createdAt: FieldValue.serverTimestamp(),
       });
@@ -1731,9 +1737,29 @@ app.delete(
 
           registryRef ? registryRef.get() : Promise.resolve(null),
         ]);
+              let shouldDeleteRegistry = false;
+
+      if (registryRef && registrySnapshot?.exists) {
+        const registryApplicationId =
+          registrySnapshot.data()?.applicationId;
+
+        if (!registryApplicationId || registryApplicationId === applicationId) {
+          shouldDeleteRegistry = true;
+        } else {
+          const registryOwnerSnapshot = await firestore
+            .collection("dormitoryApplications")
+            .doc(registryApplicationId)
+            .get();
+
+          shouldDeleteRegistry =
+            !registryOwnerSnapshot.exists ||
+            normalizeNrc(registryOwnerSnapshot.data()?.nrcNumber) !==
+              normalizedNrc;
+        }
+      }
 
       const dependentRefs = [
-        ...paymentRecordsSnapshot.docs.map((doc) => doc.ref),
+         ...paymentRecordsSnapshot.docs.map((doc) => doc.ref),
         ...confirmationsSnapshot.docs.map((doc) => doc.ref),
       ];
 
@@ -1753,11 +1779,7 @@ app.delete(
 
       finalBatch.delete(paymentProfileRef);
 
-      if (
-        registryRef &&
-        registrySnapshot?.exists &&
-        registrySnapshot.data().applicationId === applicationId
-      ) {
+          if (registryRef && shouldDeleteRegistry) {
         finalBatch.delete(registryRef);
       }
 
@@ -2304,30 +2326,66 @@ app.post("/api/dormitory/monthly-lookup", async (req, res) => {
       });
     }
 
-    const normalizedNrc = normalizeNrc(nrcNumber);
+       const normalizedNrc = normalizeNrc(nrcNumber);
 
     const nrcHash = createHash("sha256")
       .update(normalizedNrc)
       .digest("hex");
 
-    const registrySnapshot = await firestore
+    const registryRef = firestore
       .collection("dormitoryNrcRegistry")
-      .doc(nrcHash)
-      .get();
+      .doc(nrcHash);
 
-    if (!registrySnapshot.exists) {
-      return res.status(404).json({
-        success: false,
-        message: "မှတ်ပုံတင်ထားသော အချက်အလက် မတွေ့ပါ။",
+    const registrySnapshot = await registryRef.get();
+
+    let applicationId = registrySnapshot.exists
+      ? registrySnapshot.data()?.applicationId
+      : null;
+
+    let applicationSnapshot = applicationId
+      ? await firestore
+          .collection("dormitoryApplications")
+          .doc(applicationId)
+          .get()
+      : null;
+
+    // Verify that the registry points to the correct resident.
+    if (
+      !applicationSnapshot?.exists ||
+      normalizeNrc(applicationSnapshot.data()?.nrcNumber) !== normalizedNrc
+    ) {
+      const applicationsSnapshot = await firestore
+        .collection("dormitoryApplications")
+        .get();
+
+      const matches = applicationsSnapshot.docs.filter(
+        (doc) =>
+          normalizeNrc(doc.data()?.nrcNumber) === normalizedNrc &&
+          doc.data()?.applicationStatus === "Approved"
+      );
+
+      if (matches.length === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "အတည်ပြုထားသော အဆောင်နေထိုင်သူ အချက်အလက် မတွေ့ပါ။",
+        });
+      }
+
+      if (matches.length > 1) {
+        return res.status(409).json({
+          success: false,
+          message: "ဤ NRC ဖြင့် မှတ်တမ်းများစွာ တွေ့ရှိနေပါသည်။ Admin ထံ ဆက်သွယ်ပါ။",
+        });
+      }
+
+      applicationSnapshot = matches[0];
+      applicationId = applicationSnapshot.id;
+
+      await registryRef.set({
+        applicationId,
+        createdAt: FieldValue.serverTimestamp(),
       });
     }
-
-    const applicationId = registrySnapshot.data().applicationId;
-
-    const applicationSnapshot = await firestore
-      .collection("dormitoryApplications")
-      .doc(applicationId)
-      .get();
 
     if (
       !applicationSnapshot.exists ||
@@ -2348,7 +2406,6 @@ app.post("/api/dormitory/monthly-lookup", async (req, res) => {
       .collection("dormitoryMonthlyConfirmations")
       .doc(confirmationId)
       .get();
-
     return res.json({
       success: true,
       resident: {
@@ -2405,38 +2462,51 @@ app.post("/api/dormitory/monthly-confirm", async (req, res) => {
 
     const month = getMyanmarMonth();
 
+        const applicationsRef = firestore.collection(
+      "dormitoryApplications"
+    );
+
     await firestore.runTransaction(async (transaction) => {
+      // Read registry and all applications first.
       const registrySnapshot = await transaction.get(registryRef);
+      const applicationsSnapshot = await transaction.get(
+        applicationsRef
+      );
 
-      if (!registrySnapshot.exists) {
-        const error = new Error("Resident not found.");
-        error.statusCode = 404;
+      const matchingApplications = applicationsSnapshot.docs.filter(
+        (doc) =>
+          normalizeNrc(doc.data()?.nrcNumber) === normalizedNrc
+      );
+
+      const approvedApplications = matchingApplications.filter(
+        (doc) => doc.data()?.applicationStatus === "Approved"
+      );
+
+      if (approvedApplications.length > 1) {
+        const error = new Error("Multiple approved residents found.");
+        error.statusCode = 409;
         throw error;
       }
 
-      const applicationId = registrySnapshot.data().applicationId;
-
-      const applicationRef = firestore
-        .collection("dormitoryApplications")
-        .doc(applicationId);
-
-      const applicationSnapshot = await transaction.get(applicationRef);
-
-      if (
-        !applicationSnapshot.exists ||
-        applicationSnapshot.data().applicationStatus !== "Approved"
-      ) {
-        const error = new Error("Resident is not approved.");
-        error.statusCode = 403;
+      if (approvedApplications.length === 0) {
+        const error = new Error(
+          matchingApplications.length > 0
+            ? "Resident is not approved."
+            : "Resident not found."
+        );
+        error.statusCode = matchingApplications.length > 0 ? 403 : 404;
         throw error;
       }
 
+      const applicationSnapshot = approvedApplications[0];
+      const applicationId = applicationSnapshot.id;
       const resident = applicationSnapshot.data();
 
       const confirmationRef = confirmationsRef.doc(
         `${applicationId}_${month}`
       );
 
+      // Read confirmation before making any writes.
       const confirmationSnapshot = await transaction.get(
         confirmationRef
       );
@@ -2445,6 +2515,17 @@ app.post("/api/dormitory/monthly-confirm", async (req, res) => {
         const error = new Error("Already confirmed.");
         error.statusCode = 409;
         throw error;
+      }
+
+      // Repair missing or incorrect NRC registry.
+      if (
+        !registrySnapshot.exists ||
+        registrySnapshot.data()?.applicationId !== applicationId
+      ) {
+        transaction.set(registryRef, {
+          applicationId,
+          createdAt: FieldValue.serverTimestamp(),
+        });
       }
 
       transaction.create(confirmationRef, {
