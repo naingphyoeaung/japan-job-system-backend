@@ -1,4 +1,4 @@
-﻿
+
 import express from "express";
 import knayi from "knayi-myscript";
 import cors from "cors";
@@ -267,6 +267,38 @@ function requireAdminOrTeacher(req, res, next) {
 
 
 // ==========================================
+
+// ==========================================
+// DORMITORY LEADER PERMISSION
+// ==========================================
+
+function canAccessDormitory(authUser, dormitoryNumber) {
+  if (authUser?.role === "admin") return true;
+
+  return (
+    authUser?.role === "teacher" &&
+    Array.isArray(authUser?.dormitoryIds) &&
+    authUser.dormitoryIds.includes(String(dormitoryNumber))
+  );
+}
+
+function requireDormitoryLeaderOrAdmin(req, res, next) {
+  const isAdmin = req.authUser?.role === "admin";
+  const isLeader =
+    req.authUser?.role === "teacher" &&
+    Array.isArray(req.authUser?.dormitoryIds) &&
+    req.authUser.dormitoryIds.length > 0;
+
+  if (!isAdmin && !isLeader) {
+    return res.status(403).json({
+      success: false,
+      message: "Dormitory management permission is required.",
+    });
+  }
+
+  return next();
+}
+
 // CLOUDFLARE TURNSTILE VERIFICATION
 // ==========================================
 
@@ -348,7 +380,256 @@ async function getUsersByRoles(targetRoles) {
 }
 
 // ==========================================
+// ==========================================
+// DORMITORY LEADER MANAGEMENT API
+// ==========================================
+
+const VALID_DORMITORY_NUMBERS = ["41", "47", "51", "53", "92", "85"];
+
+app.get(
+  "/api/dormitory/leaders/teachers",
+  verifyFirebaseToken,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      if (!firebaseAdminReady) {
+        return res.status(503).json({
+          success: false,
+          message: "Authentication service is unavailable.",
+        });
+      }
+
+      const teachers = [];
+      let pageToken;
+
+      do {
+        const result = await getAuth().listUsers(1000, pageToken);
+
+        for (const user of result.users) {
+          if (user.customClaims?.role === "teacher") {
+            teachers.push({
+              uid: user.uid,
+              email: user.email || "",
+              displayName: user.displayName || "",
+              dormitoryIds: Array.isArray(user.customClaims?.dormitoryIds)
+                ? user.customClaims.dormitoryIds.map(String)
+                : [],
+            });
+          }
+        }
+
+        pageToken = result.pageToken;
+      } while (pageToken);
+
+      teachers.sort((a, b) =>
+        (a.displayName || a.email).localeCompare(
+          b.displayName || b.email
+        )
+      );
+
+      return res.status(200).json({
+        success: true,
+        data: teachers,
+      });
+    } catch (error) {
+      console.error("Dormitory teacher list API error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to load teacher accounts.",
+      });
+    }
+  }
+);
+
+// ==========================================
+// ==========================================
+// ASSIGN / REPLACE / REMOVE DORMITORY LEADER
+// ==========================================
+
+app.put(
+  "/api/dormitory/leaders/:dormitoryNumber",
+  verifyFirebaseToken,
+  requireAdmin,
+  async (req, res) => {
+    try {
+      if (!firebaseAdminReady) {
+        return res.status(503).json({
+          success: false,
+          message: "Authentication service is unavailable.",
+        });
+      }
+
+      const dormitoryNumber = String(
+        req.params.dormitoryNumber || ""
+      );
+
+      const targetUid = req.body?.uid;
+
+      if (!VALID_DORMITORY_NUMBERS.includes(dormitoryNumber)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid dormitory number.",
+        });
+      }
+
+      if (
+        targetUid !== null &&
+        (typeof targetUid !== "string" || !targetUid.trim())
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "A valid teacher UID or null is required.",
+        });
+      }
+
+      const auth = getAuth();
+      const users = [];
+      let pageToken;
+
+      do {
+        const result = await auth.listUsers(1000, pageToken);
+        users.push(...result.users);
+        pageToken = result.pageToken;
+      } while (pageToken);
+
+      const currentLeader = users.find(
+        (user) =>
+          user.customClaims?.role === "teacher" &&
+          Array.isArray(user.customClaims?.dormitoryIds) &&
+          user.customClaims.dormitoryIds.map(String).includes(dormitoryNumber)
+      );
+
+      let targetTeacher = null;
+
+      if (targetUid !== null) {
+        targetTeacher = users.find(
+          (user) => user.uid === targetUid.trim()
+        );
+
+        if (!targetTeacher) {
+          return res.status(404).json({
+            success: false,
+            message: "Teacher account not found.",
+          });
+        }
+
+        if (targetTeacher.customClaims?.role !== "teacher") {
+          return res.status(400).json({
+            success: false,
+            message: "Only teacher accounts can be dormitory leaders.",
+          });
+        }
+
+        const assignedElsewhere = VALID_DORMITORY_NUMBERS.find(
+          (number) =>
+            number !== dormitoryNumber &&
+            Array.isArray(targetTeacher.customClaims?.dormitoryIds) &&
+            targetTeacher.customClaims.dormitoryIds.map(String).includes(number)
+        );
+
+        if (assignedElsewhere) {
+          return res.status(409).json({
+            success: false,
+            message: `This teacher is already assigned to dormitory ${assignedElsewhere}.`,
+          });
+        }
+      }
+
+      if (
+        currentLeader?.uid === targetTeacher?.uid ||
+        (!currentLeader && !targetTeacher)
+      ) {
+        return res.status(200).json({
+          success: true,
+          message: "Dormitory leader assignment is already up to date.",
+        });
+      }
+
+      const changedUsers = [];
+
+      try {
+        if (currentLeader) {
+          const oldClaims = currentLeader.customClaims || {};
+          const updatedOldClaims = { ...oldClaims };
+          delete updatedOldClaims.dormitoryIds;
+
+          await auth.setCustomUserClaims(
+            currentLeader.uid,
+            updatedOldClaims
+          );
+
+          changedUsers.push({
+            uid: currentLeader.uid,
+            previousClaims: oldClaims,
+          });
+        }
+
+        if (targetTeacher) {
+          const targetClaims = targetTeacher.customClaims || {};
+
+          await auth.setCustomUserClaims(targetTeacher.uid, {
+            ...targetClaims,
+            dormitoryIds: [dormitoryNumber],
+          });
+
+          changedUsers.push({
+            uid: targetTeacher.uid,
+            previousClaims: targetClaims,
+          });
+        }
+      } catch (assignmentError) {
+        for (const changedUser of changedUsers.reverse()) {
+          try {
+            await auth.setCustomUserClaims(
+              changedUser.uid,
+              changedUser.previousClaims
+            );
+          } catch (rollbackError) {
+            console.error(
+              "Dormitory leader assignment rollback failed:",
+              changedUser.uid,
+              rollbackError
+            );
+          }
+        }
+
+        throw assignmentError;
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: targetTeacher
+          ? "Dormitory leader assigned successfully."
+          : "Dormitory leader removed successfully.",
+        data: {
+          dormitoryNumber,
+          leader: targetTeacher
+            ? {
+                uid: targetTeacher.uid,
+                email: targetTeacher.email || "",
+                displayName: targetTeacher.displayName || "",
+              }
+            : null,
+        },
+      });
+    } catch (error) {
+      console.error("Dormitory leader assignment API error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: "Unable to update dormitory leader assignment.",
+      });
+    }
+  }
+);
+
+// ==========================================
 // PUBLIC JOB STUDENT REGISTRATION NOTIFICATION
+// App Check protected
+// ==========================================
+// App Check protected
+// ==========================================
 // App Check protected
 // ==========================================
 
@@ -1429,7 +1710,7 @@ const nrcHash = createHash("sha256")
 app.patch(
   "/api/dormitory/:applicationId",
   verifyFirebaseToken,
-  requireAdmin,
+  requireDormitoryLeaderOrAdmin,
   async (req, res) => {
     try {
       if (!firestore) {
@@ -1541,7 +1822,21 @@ app.patch(
           throw error;
         }
 
-        const applicationsSnapshot = await transaction.get(
+        
+        const currentApplication = applicationSnapshot.data();
+
+        if (
+          !canAccessDormitory(
+            req.authUser,
+            currentApplication.dormitoryNumber
+          ) ||
+          !canAccessDormitory(req.authUser, dormitoryNumber)
+        ) {
+          const error = new Error("You cannot manage this dormitory.");
+          error.statusCode = 403;
+          throw error;
+        }
+const applicationsSnapshot = await transaction.get(
           firestore.collection("dormitoryApplications")
         );
 
@@ -1821,7 +2116,7 @@ app.delete(
 app.patch(
   "/api/dormitory/:applicationId/status",
   verifyFirebaseToken,
-  requireAdmin,
+  requireDormitoryLeaderOrAdmin,
   async (req, res) => {
     try {
       if (!firestore) {
@@ -1871,7 +2166,18 @@ app.patch(
 
           const applicationData = applicationSnapshot.data();
 
-          if (newStatus === "Approved") {
+          
+          if (
+            !canAccessDormitory(
+              req.authUser,
+              applicationData.dormitoryNumber
+            )
+          ) {
+            const error = new Error("You cannot manage this dormitory.");
+            error.statusCode = 403;
+            throw error;
+          }
+if (newStatus === "Approved") {
             const profileSnapshot =
               await transaction.get(paymentProfileRef);
 
