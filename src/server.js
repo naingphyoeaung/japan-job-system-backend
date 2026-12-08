@@ -1,5 +1,6 @@
 ﻿
 import express from "express";
+import knayi from "knayi-myscript";
 import cors from "cors";
 import dotenv from "dotenv";
 import multer from "multer";
@@ -1264,14 +1265,15 @@ app.get(
 // --------------------------------------------------
 // Dormitory registration API
 // --------------------------------------------------
-const normalizeNrc = (value) =>
-  String(value || "")
+const normalizeNrc = (value) => {
+  const raw = String(value || "");
+  const unicode = knayi.fontConvert(raw, "unicode");
+  return String(unicode || "")
     .normalize("NFC")
-    .replace(/[၀-၉]/g, (digit) =>
-      String("၀၁၂၃၄၅၆၇၈၉".indexOf(digit))
-    )
+    .replace(/[၀-၉]/g, (digit) => String("၀၁၂၃၄၅၆၇၈၉".indexOf(digit)))
     .replace(/\s+/g, "")
     .toUpperCase();
+};
 
 console.log("DORMITORY REGISTRATION ROUTE LOADED");
 app.post("/api/dormitory/register", async (req, res) => {
@@ -4203,3 +4205,4 @@ app.post(
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Backend server running on port ${PORT}`);
 });
+
