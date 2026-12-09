@@ -13,6 +13,7 @@
   "type": "module",
   "dependencies": {
     "@supabase/supabase-js": "^2.117.2",
+    "bcryptjs": "^3.0.3",
     "cloudinary": "^2.11.0",
     "cors": "^2.8.6",
     "dotenv": "^18.0.4",
@@ -25,6 +26,7 @@
     "nodemailer": "^10.6.1"
   },
   "devDependencies": {
-    "nodemon": "^3.1.14"
+    "nodemon": "^3.1.14",
+    "supertest": "^7.3.2"
   }
 }
