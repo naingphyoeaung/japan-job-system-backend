@@ -27,6 +27,7 @@ import {
 
 import { getAuth } from "firebase-admin/auth";
 import { getAppCheck } from "firebase-admin/app-check";
+import { createDormitoryLeaderAccountsRouter } from "./routes/dormitoryLeaderAccounts.js";
 
 dotenv.config();
 
@@ -164,7 +165,7 @@ app.use(express.json({ limit: "20mb" }));
 // --------------------------------------------------
 
 async function verifyFirebaseToken(req, res, next) {
- const authorization = req.headers.authorization || "";
+  const authorization = req.headers.authorization || "";
 
   try {
     if (!firebaseAdminReady || getApps().length === 0) {
@@ -183,30 +184,82 @@ async function verifyFirebaseToken(req, res, next) {
       });
     }
 
-    const decodedToken = await getAuth().verifyIdToken(
-      match[1]
-    );
+    let decodedToken = await getAuth().verifyIdToken(match[1]);
+
+    // Dormitory Leader tokens must also pass revocation checks.
+    if (decodedToken.role === "dormitoryLeader") {
+      decodedToken = await getAuth().verifyIdToken(match[1], true);
+
+      const username = decodedToken.leaderUsername;
+
+      if (
+        !firestore ||
+        typeof username !== "string" ||
+        !/^[a-z0-9][a-z0-9._-]{2,31}$/.test(username) ||
+        !VALID_DORMITORY_NUMBERS.includes(String(decodedToken.dormitoryNumber))
+      ) {
+        return res.status(401).json({
+          success: false,
+          message: "Dormitory Leader account is unavailable. Please sign in again.",
+        });
+      }
+
+      let accountSnapshot;
+
+      try {
+        accountSnapshot = await firestore
+          .collection("dormitoryLeaderAccounts")
+          .doc(username)
+          .get();
+      } catch (firestoreError) {
+        console.error("Dormitory Leader account lookup failed:", {
+          code: firestoreError.code,
+          message: firestoreError.message,
+        });
+
+        return res.status(503).json({
+          success: false,
+          message: "Account verification service is temporarily unavailable.",
+        });
+      }
+
+      if (!accountSnapshot.exists) {
+        return res.status(401).json({
+          success: false,
+          message: "Dormitory Leader account is unavailable. Please sign in again.",
+        });
+      }
+
+      const account = accountSnapshot.data();
+
+      if (
+        account.active !== true ||
+        account.username !== username ||
+        account.uid !== decodedToken.uid ||
+        String(account.dormitoryNumber) !== String(decodedToken.dormitoryNumber)
+      ) {
+        return res.status(401).json({
+          success: false,
+          message: "Account status or assignment changed. Please sign in again.",
+        });
+      }
+    }
 
     req.authUser = decodedToken;
-
     return next();
   } catch (error) {
-  console.error("Authentication failed:", {
-  code: error.code,
-  name: error.name,
-  message: error.message,
-  tokenType: typeof authorization.match(/^Bearer (.+)$/i)?.[1],
-  tokenParts:
-    authorization.match(/^Bearer (.+)$/i)?.[1]?.split(".").length,
-});
+    console.error("Authentication failed:", {
+      code: error.code,
+      name: error.name,
+      message: error.message,
+    });
 
     return res.status(401).json({
       success: false,
-      message: "Invalid or expired authentication token.",
+      message: "Invalid, expired, or revoked authentication token.",
     });
   }
 }
-
 
 async function verifyAppCheckToken(req, res, next) {
   const appCheckToken = req.headers["x-firebase-appcheck"];
@@ -275,21 +328,30 @@ function requireAdminOrTeacher(req, res, next) {
 function canAccessDormitory(authUser, dormitoryNumber) {
   if (authUser?.role === "admin") return true;
 
+  if (authUser?.role === "dormitoryLeader") {
+    return (
+      String(authUser?.dormitoryNumber) === String(dormitoryNumber)
+    );
+  }
+
   return (
     authUser?.role === "teacher" &&
     Array.isArray(authUser?.dormitoryIds) &&
-    authUser.dormitoryIds.includes(String(dormitoryNumber))
+    authUser.dormitoryIds.map(String).includes(String(dormitoryNumber))
   );
 }
 
 function requireDormitoryLeaderOrAdmin(req, res, next) {
   const isAdmin = req.authUser?.role === "admin";
-  const isLeader =
+  const isTeacherLeader =
     req.authUser?.role === "teacher" &&
     Array.isArray(req.authUser?.dormitoryIds) &&
     req.authUser.dormitoryIds.length > 0;
+  const isDormitoryLeader =
+    req.authUser?.role === "dormitoryLeader" &&
+    VALID_DORMITORY_NUMBERS.includes(String(req.authUser?.dormitoryNumber));
 
-  if (!isAdmin && !isLeader) {
+  if (!isAdmin && !isTeacherLeader && !isDormitoryLeader) {
     return res.status(403).json({
       success: false,
       message: "Dormitory management permission is required.",
@@ -4505,10 +4567,21 @@ app.post(
   requireAdminOrTeacher,
   revokeJobStudentDraft
 );
+// Dormitory Leader Accounts API
+app.use(
+  "/api/dormitory-leader-accounts",
+  createDormitoryLeaderAccountsRouter({
+    firestore,
+    auth: getAuth(),
+    FieldValue,
+    verifyFirebaseToken,
+    verifyAppCheckToken,
+    requireAdmin,
+  })
+);
 // Start Server
 // --------------------------------------------------
 
 app.listen(PORT, "0.0.0.0", () => {
   console.log(`Backend server running on port ${PORT}`);
 });
-
